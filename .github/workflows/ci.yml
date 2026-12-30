@@ -4,8 +4,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-env:
-  GOPRIVATE: github.com/GoCodeAlone/*
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,13 +14,12 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Configure Git for private repos
-        if: ${{ secrets.RELEASES_TOKEN != '' }}
-        run: git config --global url."https://x-access-token:${{ secrets.RELEASES_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - run: go test -race ./...
       - run: go vet ./...
 
   strict-contracts:
+    env:
+      WFCTL_VERSION: v0.64.0
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -31,10 +28,105 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Configure Git for private repos
-        if: ${{ secrets.RELEASES_TOKEN != '' }}
-        run: git config --global url."https://x-access-token:${{ secrets.RELEASES_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - name: Validate strict plugin contracts
+      - name: Check the Workflow module against the verified tool pin
+        shell: bash
         run: |
-          WFCTL_VERSION=$(go list -m -f '{{.Version}}' github.com/GoCodeAlone/workflow)
-          go run github.com/GoCodeAlone/workflow/cmd/wfctl@${WFCTL_VERSION} plugin validate --file plugin.json --strict-contracts
+          set -euo pipefail
+          version=$(GOWORK=off go list -mod=readonly -m -f '{{if not .Replace}}{{.Version}}{{end}}' github.com/GoCodeAlone/workflow)
+          [[ "$version" == "$WFCTL_VERSION" ]]
+      - uses: GoCodeAlone/setup-wfctl@ccd49647724015d060c5b13e3a05f9f065cebf36
+        with:
+          version: ${{ env.WFCTL_VERSION }}
+          expected-sha256: b9bbb1ea59310d171d576cbb71590987a3cd4ff6f338603109249a96fb8db53e
+          install-dir: ${{ runner.temp }}/websocket-wfctl
+          use-cache: 'false'
+      - name: Validate development sources and require all four strict contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/websocket-wfctl/wfctl" plugin validate-contract .
+          python3 -I -B -S - <<'PY'
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          name = "workflow-plugin-websocket"
+          manifest = json.loads(Path("plugin.json").read_bytes())
+          require(manifest["name"] == name and manifest["type"] == "external", "wrong source manifest")
+          require(manifest["capabilities"] == {
+              "moduleTypes": ["ws.server"],
+              "stepTypes": ["step.ws_send", "step.ws_close"],
+              "triggerTypes": ["websocket"],
+          }, "unexpected advertised contracts")
+          descriptors = json.loads(Path("plugin.contracts.json").read_bytes())["contracts"]
+          require(sorted((d["kind"], d["type"], d["mode"]) for d in descriptors) == [
+              ("module", "ws.server", "strict_proto"),
+              ("step", "step.ws_close", "strict_proto"),
+              ("step", "step.ws_send", "strict_proto"),
+              ("trigger", "websocket", "strict_proto"),
+          ], "unexpected descriptor set")
+
+          prefix = "workflow.plugin.websocket.v1."
+          for d in descriptors:
+              stem = {"ws.server": "WSServer", "step.ws_send": "WSSend",
+                      "step.ws_close": "WSClose", "websocket": "WebSocketTrigger"}[d["type"]]
+              require(d["config"] == prefix + stem + "Config", "wrong config binding")
+              if d["kind"] == "step":
+                  require(d["input"] == prefix + stem + "Input" and d["output"] == prefix + stem + "Output",
+                          "wrong step binding")
+
+          # wfctl discovers real workflow-plugin-* children. An empty root can pass.
+          temp = Path(os.environ["RUNNER_TEMP"])
+          with tempfile.TemporaryDirectory(dir=temp) as root:
+              repo = Path(root) / name
+              repo.mkdir()
+              for filename in ("go.mod", "plugin.json"):
+                  shutil.copyfile(filename, repo / filename)
+              audit = [temp / "websocket-wfctl/wfctl", "audit", "plugins", "--repo-root", root,
+                       "--strict", "--strict-contracts", "--json"]
+              missing = subprocess.run(audit, stdout=subprocess.PIPE)
+              require(missing.returncode == 1, "missing sidecar must fail")
+              codes = sorted(f["code"] for f in json.loads(missing.stdout)["findings"])
+              require(codes == ["missing_module_contract_descriptor", "missing_step_contract_descriptor",
+                                "missing_step_contract_descriptor", "missing_trigger_contract_descriptor"],
+                      "wrong missing-sidecar diagnostics")
+              print("Confirmed missing-sidecar refusal for all four contracts", flush=True)
+
+              shutil.copyfile("plugin.contracts.json", repo / "plugin.contracts.json")
+              result = json.loads(subprocess.check_output(audit))
+              plugin, = result["plugins"]
+              summary = result["summary"]
+              require(summary["total"] == summary["canonical"] == 1 and summary["status"] == "PASS"
+                      and not result["findings"] and not plugin["findings"], "unexpected audit findings")
+              require(plugin["repoPath"] == str(repo) and plugin["manifestName"] == name
+                      and plugin["hasGoMod"] and plugin["hasPluginJSON"] and plugin["contractFileFound"],
+                      "wrong plugin audited")
+              for kind, count in (("modules", 1), ("steps", 2), ("triggers", 1), ("serviceMethods", 0)):
+                  require(plugin["contractCoverage"][kind] == {
+                      "total": count, "strict": count, "missing": 0, "legacy": 0,
+                  }, "unexpected coverage for " + kind)
+              print("Strict source coverage verified for ws.server, step.ws_send, step.ws_close and websocket")
+          PY
+      - name: Validate published v0.5.6 Registry bytes with the matching tag sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Release inputs are independent of the development manifest, which has no downloads.
+          release=$(mktemp -d "$RUNNER_TEMP/websocket-release.XXXXXXXX")
+          cd "$release"
+          curl -fsS --max-time 60 -o manifest.json \
+            https://raw.githubusercontent.com/GoCodeAlone/workflow-registry/c047982a8d1e02a726e69cbaedc242ac5978f2e4/plugins/workflow-plugin-websocket/manifest.json
+          curl -fsS --max-time 60 -o plugin.contracts.json \
+            https://raw.githubusercontent.com/GoCodeAlone/workflow-plugin-websocket/5f59674b0747753099d6dda2e28eaed46866ebe9/plugin.contracts.json
+          sha256sum --check --strict - <<'SUMS'
+          36254e8e9f8b61aeb9306f79861d777d8b570cc4fae4a2273e3b89fc118e989c  manifest.json
+          887dad0188b1f28abc10823808f14a2cff779de4470290b971a1c0ff5bcc6b21  plugin.contracts.json
+          SUMS
+          "$RUNNER_TEMP/websocket-wfctl/wfctl" plugin validate --file manifest.json --strict-contracts
